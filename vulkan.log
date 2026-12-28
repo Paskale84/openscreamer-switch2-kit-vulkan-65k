@@ -1,0 +1,75 @@
+vulkan presenter: start
+swapchain 1920x1080, 3 images, format 37
+ready
+gpu: the GPU draws the triangles
+65K: 28 menu pictures
+65K: menu picture 3 on the screen, 46%
+picture 640x400
+65K: 426 of 426 textures from build/dec/MAP4H02/MAP4.MLB
+65K: the backdrop
+65K: 20 of 20 textures from build/dec/CARS102/AUTO1.MLB
+65K: 19 of 19 textures from build/dec/CARS202/AUTO2.MLB
+65K: 21 of 21 textures from build/dec/CARS302/AUTO3.MLB
+65K: 17 of 18 textures from build/dec/CARS402/AUTO4.MLB
+65K: 1 of 1 textures from build/dec/ENVP402/ENV.MLB
+65K: 47 of 47 textures from build/dec/MAP4H02/MISC.MLB
+gpu: the 3D at twice the size
+gpu: buffer 0, 2048 KB, memory type 1 flags 0x7
+gpu: buffer 1, 256 KB, memory type 1 flags 0x7
+gpu: buffer 2, 65536 KB, memory type 1 flags 0x7
+gpu: buffer 3, 1024 KB, memory type 1 flags 0x7
+gpu: buffer 4, 64 KB, memory type 1 flags 0x7
+gpu: buffer 5, 4096 KB, memory type 1 flags 0x7
+gpu: buffer 6, 4096 KB, memory type 1 flags 0x7
+gpu: buffer 7, 256 KB, memory type 1 flags 0x7
+gpu: buffer 8, 16384 KB, memory type 1 flags 0x7
+gpu: buffer 9, 512 KB, memory type 1 flags 0x7
+gpu: fine textures
+65K: menu picture 3 on the screen, 46%
+gpu: buffer 1, 512 KB, memory type 1 flags 0x7
+65K: menu picture 3 on the screen, 46%
+65K: menu picture 0 on the screen, 92%
+65K: menu picture 26 on the screen, 100%
+65K: menu picture 1 on the screen, 43%
+65K: menu picture 2 on the screen, 62%
+65K: menu picture 13 on the screen, 86%
+65K: 207 of 207 textures from build/dec/MAP1H02/MAP1.MLB
+65K: the backdrop
+65K: 19 of 19 textures from build/dec/CARS102/AUTO2.MLB
+65K: 22 of 22 textures from build/dec/CARS202/AUTO3.MLB
+65K: 18 of 18 textures from build/dec/CARS302/AUTO4.MLB
+65K: 20 of 20 textures from build/dec/CARS402/AUTO1.MLB
+65K: 1 of 1 textures from build/dec/ENVP102/ENV.MLB
+65K: 10 of 10 textures from build/dec/MAP1H02/MISC.MLB
+picture 1280x800
+65K: COCK2_H.PKC, 96553 pixels
+frame 600: present+vsync 0.2 ms (mean)
+speed: 0.0 lists a second; waiting for the screen 4.6 ms
+gpu: 12.9 ms a list (send 2.1, GPU 6.0, back 0.3), 4907 triangles, 190 pages (1.9 sent), 1280x800
+frame 1200: present+vsync 0.2 ms (mean)
+speed: 60.0 lists a second; waiting for the screen 3.8 ms
+gpu: 13.0 ms a list (send 1.9, GPU 6.9, back 0.3), 4608 triangles, 116 pages (0.2 sent), 1280x800
+frame 1800: present+vsync 0.2 ms (mean)
+speed: 59.9 lists a second; waiting for the screen 4.1 ms
+gpu: 13.0 ms a list (send 2.0, GPU 6.6, back 0.3), 4454 triangles, 219 pages (0.1 sent), 1280x800
+frame 2400: present+vsync 0.2 ms (mean)
+speed: 60.0 lists a second; waiting for the screen 4.6 ms
+gpu: 13.3 ms a list (send 1.9, GPU 6.4, back 0.3), 3639 triangles, 204 pages (0.0 sent), 1280x800
+frame 3000: present+vsync 0.2 ms (mean)
+speed: 59.7 lists a second; waiting for the screen 2.9 ms
+gpu: 12.5 ms a list (send 2.4, GPU 6.8, back 0.3), 6089 triangles, 332 pages (0.0 sent), 1280x800
+frame 3600: present+vsync 0.2 ms (mean)
+speed: 60.1 lists a second; waiting for the screen 3.3 ms
+gpu: 12.5 ms a list (send 2.4, GPU 6.5, back 0.3), 5895 triangles, 124 pages (0.0 sent), 1280x800
+frame 4200: present+vsync 0.2 ms (mean)
+speed: 59.9 lists a second; waiting for the screen 3.5 ms
+gpu: 12.6 ms a list (send 2.4, GPU 6.5, back 0.3), 5674 triangles, 192 pages (0.0 sent), 1280x800
+frame 4800: present+vsync 0.2 ms (mean)
+speed: 60.0 lists a second; waiting for the screen 3.5 ms
+gpu: 12.8 ms a list (send 2.2, GPU 6.8, back 0.3), 4866 triangles, 128 pages (0.0 sent), 1280x800
+picture 640x400
+picture 1280x800
+picture 640x400
+65K: menu picture 3 on the screen, 46%
+65K: menu picture 26 on the screen, 98%
+65K: menu picture 0 on the screen, 92%
