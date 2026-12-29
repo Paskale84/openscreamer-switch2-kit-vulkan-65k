@@ -16,7 +16,8 @@ The plain version, without the GPU renderer, is
 - Filtered textures: less shimmering in the distance, sharper edges up close
 - Smooth outlines for trees, fences and other cut-out pictures
 - Right stick: look around and behind the car
-- Controller vibration for walls and cars, grass and skids (OpenScreamer's rumble, sent straight to the console)
+- Controller vibration, sent straight to the console: walls and cars, grass, skids, braking and gear changes
+- Vibration with sides: a knock or grass on the right is felt in the right Joy-Con
 - Vibration fix: the player's car no longer shakes at speed
 
 Text, icons, needles and other moving HUD elements are still 256 colours.
@@ -47,7 +48,7 @@ The right stick moves the camera.
 ## Logs and switches
 
 Logs are written to `/switch/openscreamer-vk/`: `vulkan.log` and `openscreamer.log`.
-To compare or troubleshoot, create an empty file with one of these names in the same folder:
+To compare or troubleshoot, create a file with one of these names in the same folder (empty, except `rumble.txt`):
 
 | File | Effect |
 |------|--------|
@@ -57,6 +58,7 @@ To compare or troubleshoot, create an empty file with one of these names in the 
 | `texture_vecchie.txt` | the earlier, simpler filtering |
 | `lores.txt` | 3D at the game's own resolution |
 | `novibra.txt` | no controller vibration |
+| `rumble.txt` | vibration strength in percent: the file holds one number (`100` is normal, `0` is off) |
 
 ## Shaders
 
