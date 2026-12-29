@@ -1,5 +1,5 @@
 diff --git a/port/CMakeLists.txt b/port/CMakeLists.txt
-index 645a112..767f628 100644
+index 645a112..7dec7e6 100644
 --- a/port/CMakeLists.txt
 +++ b/port/CMakeLists.txt
 @@ -59,6 +59,53 @@ if(MISTER_HYBRID)
@@ -517,7 +517,7 @@ index 0000000..616e994
 +	0x00000006,0x00000030,0x0000002e,0x0000002f,0x000200fe,0x00000030,0x00010038
 +};
 diff --git a/port/src/controls.c b/port/src/controls.c
-index acc781c..724f93f 100644
+index acc781c..546b196 100644
 --- a/port/src/controls.c
 +++ b/port/src/controls.c
 @@ -116,6 +116,35 @@ static void pad_find(void)
@@ -567,7 +567,30 @@ index acc781c..724f93f 100644
      sw[2] = SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_DPAD_LEFT) || x < -16000;
      sw[3] = SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT) || x > 16000;
      sw[4] = SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-@@ -194,8 +223,8 @@ void controls_read(controls_state *out)
+@@ -147,6 +176,10 @@ int controls_pad(int sw[6])
+     return 1;
+ }
+ 
++#if defined(__SWITCH__) && defined(OS_VULKAN)
++extern void vkshow_rumble(float low, float high);      /* (vkshow.c: hid itself) */
++#endif
++
+ /* the game controller's two motors, 0..1 each (the heavy one, the light one).
+    Called every picture: the controller is only told when the strength has
+    changed, or to keep it going. */
+@@ -160,7 +193,11 @@ void controls_rumble(float low, float high)
+     if (!g_pad) { was_low = was_high = -1; return; }
+     Uint32 now = SDL_GetTicks();
+     if (l == was_low && h == was_high && (!(l | h) || now - told < 300)) return;
++#if defined(__SWITCH__) && defined(OS_VULKAN)
++    vkshow_rumble((float)l / 65535.0f, (float)h / 65535.0f);
++#else
+     SDL_GameControllerRumble(g_pad, (Uint16)l, (Uint16)h, 1000);
++#endif
+     was_low = l; was_high = h; told = now;
+ }
+ 
+@@ -194,8 +231,8 @@ void controls_read(controls_state *out)
      if (a_free && keys[SDL_SCANCODE_A]) sw[4] = 1;
      if (z_free && keys[SDL_SCANCODE_Z]) sw[5] = 1;
      if (g_pad) {
@@ -578,7 +601,7 @@ index acc781c..724f93f 100644
          sw[2] |= SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
          sw[3] |= SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
          sw[4] |= SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-@@ -229,6 +258,25 @@ void controls_read(controls_state *out)
+@@ -229,6 +266,25 @@ void controls_read(controls_state *out)
      g_gear_was[0] = sw[4]; g_gear_was[1] = sw[5];
  }
  
@@ -604,7 +627,7 @@ index acc781c..724f93f 100644
  static int as_key(SDL_Event *ev, SDL_Keycode sym, int down)
  {
      Uint32 stamp = ev->common.timestamp;
-@@ -237,7 +285,11 @@ static int as_key(SDL_Event *ev, SDL_Keycode sym, int down)
+@@ -237,7 +293,11 @@ static int as_key(SDL_Event *ev, SDL_Keycode sym, int down)
      ev->key.timestamp = stamp;
      ev->key.state = down ? SDL_PRESSED : SDL_RELEASED;
      ev->key.keysym.sym = sym;
@@ -616,7 +639,7 @@ index acc781c..724f93f 100644
      return 1;
  }
  
-@@ -261,8 +313,8 @@ static SDL_Keycode button_key(int button)
+@@ -261,8 +321,8 @@ static SDL_Keycode button_key(int button)
      case SDL_CONTROLLER_BUTTON_MISC1:      return SDLK_RETURN;    /* (the core's own Menu OK / Back buttons) */
      case SDL_CONTROLLER_BUTTON_PADDLE1:    return SDLK_ESCAPE;
  #else
@@ -4521,10 +4544,10 @@ index 6c0c016..eade220 100644
  #define CONCAT11(hi, lo) ((uint16_t)((uint8_t)(hi) << 8 | (uint8_t)(lo)))
 diff --git a/port/src/vkshow.c b/port/src/vkshow.c
 new file mode 100644
-index 0000000..88345d6
+index 0000000..b049489
 --- /dev/null
 +++ b/port/src/vkshow.c
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,420 @@
 +/* OpenScreamer on Switch 2: the game's picture to the screen through Vulkan (OunceVK).
 + * No shaders: the picture is copied to an image and blitted, linearly filtered,
 + * into a 4:3 box.  Built as its OWN library: port.c puts the game's statics back
@@ -4725,8 +4748,80 @@ index 0000000..88345d6
 +    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
 +}
 +
++/*
++ * THE CONTROLLER'S MOTORS, told straight to the console (hid), not through SDL.  The game
++ * asks for two strengths, heavy and light; each Joy-Con's motor takes them as its low and
++ * high band.  A value holds until another is sent, so what the game has stopped asking for
++ * is stopped here (the race left while something shook).  A short shake as the first race
++ * begins says the motors answer; novibra.txt beside the log: none of it.
++ */
++static HidVibrationDeviceHandle rm_dev[2];
++static HidNpadIdType rm_id;
++static u32 rm_tag;
++static int rm_n, rm_tried, rm_on;
++static float rm_low, rm_high, rm_sent_low = -1.0f, rm_sent_high = -1.0f;
++static u64 rm_told, rm_hello;
++
++static u64 rm_ms(void) { return armTicksToNs(armGetSystemTick()) / 1000000; }
++
++static int rm_open(void)
++{
++    const u32 hand = hidGetNpadStyleSet(HidNpadIdType_Handheld);
++    const HidNpadIdType id = hand ? HidNpadIdType_Handheld : HidNpadIdType_No1;
++    const u32 set = hand ? hand : hidGetNpadStyleSet(HidNpadIdType_No1);
++    if (!set) return 0;
++    const u32 tag = (set & HidNpadStyleTag_NpadHandheld) ? HidNpadStyleTag_NpadHandheld
++                  : (set & HidNpadStyleTag_NpadFullKey) ? HidNpadStyleTag_NpadFullKey
++                  : (set & HidNpadStyleTag_NpadJoyDual) ? HidNpadStyleTag_NpadJoyDual : (set & (0u - set));
++    if (rm_tried && tag == rm_tag && id == rm_id) return rm_n > 0;
++    const int n = (tag & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) ? 1 : 2;
++    const Result rc = hidInitializeVibrationDevices(rm_dev, n, id, (HidNpadStyleTag)tag);
++    say("rumble: %s, styles 0x%x, used 0x%x, %d motors, init 0x%x", hand ? "handheld" : "controller 1", set, tag, n, rc);
++    rm_tried = 1; rm_tag = tag; rm_id = id;
++    rm_n = R_SUCCEEDED(rc) ? n : 0;
++    return rm_n > 0;
++}
++
++static void rm_tick(void)
++{
++    if (!rm_on) return;
++    const u64 now = rm_ms();
++    float low = rm_low, high = rm_high;
++    if (now - rm_told > 600) low = high = 0.0f;
++    if (now < rm_hello) low = high = 0.6f;
++    if (low == rm_sent_low && high == rm_sent_high) return;
++    if (!rm_open()) return;
++    HidVibrationValue v[2];
++    for (int i = 0; i < 2; i++) { v[i].amp_low = low; v[i].freq_low = 160.0f; v[i].amp_high = high; v[i].freq_high = 320.0f; }
++    const Result rc = hidSendVibrationValues(rm_dev, v, rm_n);
++    static int said;
++    if (!said) { said = 1; say("rumble: first send 0x%x", rc); }
++    rm_sent_low = low; rm_sent_high = high;
++}
++
++void vkshow_rumble(float low, float high)
++{
++    static int no = -1;
++    if (no < 0) {
++        char path[256];
++        snprintf(path, sizeof path, "%s", LOG);
++        char *slash = strrchr(path, '/');
++        no = 0;
++        if (slash) {
++            snprintf(slash + 1, sizeof path - (size_t)(slash + 1 - path), "novibra.txt");
++            FILE *f = fopen(path, "r");
++            if (f) { fclose(f); no = 1; }
++        }
++    }
++    if (no) return;
++    if (!rm_on) { rm_on = 1; rm_hello = rm_ms() + 300; }
++    rm_low = low; rm_high = high; rm_told = rm_ms();
++    rm_tick();
++}
++
 +void vkshow_present(void)
 +{
++    rm_tick();
 +    /* there is no SDL window, so the system's "close" is asked for here */
 +    if (!appletMainLoop()) {
 +        SDL_Event ev;

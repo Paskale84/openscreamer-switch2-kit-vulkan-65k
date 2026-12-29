@@ -16,6 +16,7 @@ The plain version, without the GPU renderer, is
 - Filtered textures: less shimmering in the distance, sharper edges up close
 - Smooth outlines for trees, fences and other cut-out pictures
 - Right stick: look around and behind the car
+- Controller vibration for walls and cars, grass and skids (OpenScreamer's rumble, sent straight to the console)
 - Vibration fix: the player's car no longer shakes at speed
 
 Text, icons, needles and other moving HUD elements are still 256 colours.
@@ -55,6 +56,7 @@ To compare or troubleshoot, create an empty file with one of these names in the 
 | `nofilter.txt` | no texture filtering |
 | `texture_vecchie.txt` | the earlier, simpler filtering |
 | `lores.txt` | 3D at the game's own resolution |
+| `novibra.txt` | no controller vibration |
 
 ## Shaders
 
