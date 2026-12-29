@@ -1,0 +1,438 @@
+#version 450
+// The game's per-pixel loop (raster_job) on the GPU.  One invocation is one pixel: it
+// walks the triangles of its tile IN THE LIST'S ORDER, so blending and the game's own
+// depth rules come out as on the CPU, with nothing to synchronise.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+struct Tri {
+    float ax, ay, x0, y0, x1, y1;
+    float s_long, s_up, s_low;
+    float ia, diz, dizy, ua, duz, duzy, va, dvz, dvzy;
+    float zbias, gvy, eh;
+    int minx, maxx, ys, ye;
+    int id, flags, page, avail, fade, flat_c, wrap_mask;
+    uint box;                         // the face's texels: u and v, least and most
+    int hi_page, hi_avail, hi_pal;    // the same texture of the 65K-colour set (hi_pal -1: none)
+};
+layout(std430, binding = 0) readonly buffer Tris { Tri tri[]; };
+layout(std430, binding = 1) readonly buffer Bins { uint bins[]; };     // [2*tile]: first, count; then the lists
+layout(std430, binding = 2) readonly buffer Pages { uint pages[]; };
+layout(std430, binding = 3) readonly buffer Tables { uint tables[]; }; // the distance table (65536), then the blend table
+struct Obj { float d2; uint flags; };
+layout(std430, binding = 4) readonly buffer Objs { Obj obj[]; };
+layout(std430, binding = 5) buffer Frame { uint frame[]; };            // colour | owner << 16
+layout(std430, binding = 6) buffer Depth { float depth[]; };
+layout(std430, binding = 7) buffer Col { uint col[]; };                // the game's picture, a byte a pixel
+layout(std430, binding = 8) buffer Big { uint big[]; };                // the drawn one, `scale` times as wide and high
+layout(std430, binding = 9) buffer Ref { uint ref[]; };                // the game's picture as the GPU left it
+layout(push_constant) uniform P { int width, height, tiles_x, smg_rows, tie_rule; float cy, focal_y; int from, scale, filtered; } pc;
+// from: 0 the depth was just cleared, 1 the GPU holds it, 2 the CPU sent it
+
+const int KEYED = 1, GLASS = 2, WRAPS = 4, SPRITE = 8;
+const uint CARPET = 1u, GROUND = 2u;
+
+int iceil_(float x) { int i = int(x); return i + int(x > float(i)); }
+int ifloor_(float x) { int i = int(x); return i - int(x < float(i)); }
+uint byte_at(uint word, uint n) { return (word >> ((n & 3u) * 8u)) & 255u; }
+
+bool over_ground(float mine, float there, float py, float gvy, float h)
+{
+    float below = gvy - (pc.cy - py) / (pc.focal_y * mine);
+    return below > -256.0 && mine > there * 0.85 * h / (h + (below > 0.0 ? below : 0.0));
+}
+
+bool depth_keep(float mine, float there, int other, int id, bool cm, bool sprite, float py, float gvy, float eh)
+{
+    if (mine > there * 2.0) return true;
+    bool tie = pc.tie_rule != 0;
+    if (sprite && other >= 0 && (obj[other].flags & GROUND) != 0u && over_ground(mine, there, py, gvy, eh)) return true;
+    if (mine * 2.0 < there) return false;
+    bool co = other >= 0 && (obj[other].flags & CARPET) != 0u;
+    if (tie && other >= 0 && cm != co && there > 0.0)
+        return !(cm ? mine < there * 2.0 : mine * 2.0 < there);
+    if (tie && other >= 0 && other != id && id >= 0 && there > 0.0 &&
+        mine > there * 0.9999 && mine < there * 1.0001 && obj[other].d2 != obj[id].d2)
+        return !(obj[id].d2 > obj[other].d2);
+    return !(mine < there);
+}
+
+// The big picture keeps for each pixel the four palette numbers around its place and how far
+// it is between them: the screen's pass blends their colours, through the palette as it is
+// then shown (the fades).  `quad` is that, for the pixel being drawn.
+uint quad, part_w;
+// ...and `deep`: what the 65K-colour texel has that the 256-colour one has not, red green
+// blue from 128, added by the screen's pass to the colour it makes
+uint deep;
+const uint FLAT_DEEP = 0x808080u;
+const uint BASE_AT = 94208u / 4u, HIC_AT = 95232u;    // in `tables`: the track's palette, the 16-bit ones
+
+ivec3 base_rgb(uint i) { uint c = tables[BASE_AT + i]; return ivec3(int((c >> 16) & 255u), int((c >> 8) & 255u), int(c & 255u)); }
+
+// THE SKY, from the 65K-colour set's backdrop: after the palettes come the place of the
+// picture (as sky_paint has it), the 256-colour backdrop and the 16-bit one, which is the
+// same picture mirrored.  Byte offsets in `tables`.
+const uint SKY_P = 226304u / 4u, SKY_8 = 226368u, SKY_16 = 357440u;
+float sky_f(uint i) { return uintBitsToFloat(tables[SKY_P + i]); }
+
+void sky(vec2 p)
+{
+    int w = int(tables[SKY_P]), h = int(tables[SKY_P + 1u]);
+    if (w == 0) return;
+    float off = sky_f(2u), top = sky_f(3u), cr = sky_f(4u), sr = sky_f(5u), half_w = sky_f(6u), sx = sky_f(7u), sy = sky_f(8u), cy = sky_f(9u);
+    float ax = (p.x - half_w) / sx, ay = (cy - p.y) / sy;
+    float u = off + half_w / sx + ax * cr - ay * sr, v = cy / sy - (ax * sr + ay * cr) - top;
+    if (v >= float(h)) return;                       // the ground's colour, below the backdrop
+    u -= 0.5; v -= 0.5;
+    int iu = int(floor(u)), iv = int(floor(v));
+    int fx = int((u - float(iu)) * 255.0), fy_ = int((v - float(iv)) * 255.0);
+    uvec4 idx;
+    ivec3 more_[4];
+    for (int k = 0; k < 4; k++) {
+        int x = (iu + (k & 1)) & (w - 1), y = clamp(iv + (k >> 1), 0, h - 1);
+        uint a = SKY_8 + uint(y * w + x), b = SKY_16 + uint(y * w + (w - 1 - x)) * 2u;
+        idx[k] = byte_at(tables[a >> 2], a);
+        uint c = (tables[b >> 2] >> ((b & 2u) * 8u)) & 65535u;
+        more_[k] = ivec3(int((c >> 11) * 255u / 31u), int(((c >> 5) & 63u) * 255u / 63u), int((c & 31u) * 255u / 31u)) - base_rgb(idx[k]);
+    }
+    ivec3 e = ((more_[0] * (256 - fx) + more_[1] * fx) * (256 - fy_) + (more_[2] * (256 - fx) + more_[3] * fx) * fy_) / 65536;
+    uvec3 ue = uvec3(clamp(e + 128, 0, 255));
+    quad = idx.x | (idx.y << 8) | (idx.z << 16) | (idx.w << 24);
+    part_w = uint(fx) | (uint(fy_) << 8);
+    deep = (ue.x << 16) | (ue.y << 8) | ue.z;
+}
+
+// the 16-bit texel at offset o of the triangle's page, less the 256-colour one (idx) there
+ivec3 more(uint t, uint idx, uint o)
+{
+    if (int(o) >= tri[t].hi_avail) return ivec3(0);
+    uint where = uint(tri[t].hi_page) * 65536u + o;
+    uint i = byte_at(pages[where >> 2], where);
+    uint at = HIC_AT + uint(tri[t].hi_pal) * 512u + i * 2u;
+    uint v = (tables[at >> 2] >> ((at & 2u) * 8u)) & 65535u;
+    ivec3 c = ivec3(int((v >> 11) * 255u / 31u), int(((v >> 5) & 63u) * 255u / 63u), int((v & 31u) * 255u / 31u));
+    return c - base_rgb(idx);
+}
+
+uvec2 texel(uint t, int tu, int tv, uvec2 instead)
+{
+    int flags = tri[t].flags;
+    if ((flags & WRAPS) != 0) { tu &= tri[t].wrap_mask; tv &= tri[t].wrap_mask; }
+    else {                            // not past the face's own texels: the next picture's are there
+        uint b = tri[t].box;
+        tu = clamp(tu, int(b & 255u), int((b >> 8) & 255u));
+        tv = clamp(tv, int((b >> 16) & 255u), int(b >> 24));
+    }
+    int o = tv * 256 + tu;
+    if (o >= tri[t].avail) return instead;
+    uint place = uint(o);
+    uint where = uint(tri[t].page) * 65536u + uint(o);
+    uint idx = byte_at(pages[where >> 2], where);
+    return idx == 0u ? instead : uvec2(idx, place);    // (nothing there: a hole must not tint its rim)
+}
+
+// FAR AWAY, where a pixel of the big picture covers more than a texel: four texels spread
+// over what it covers (along the longer way, on a road seen aslant) and their mean, so the
+// asphalt does not crawl.  NEAR, where a texel covers several pixels: between the four, a
+// little harder than straight, and along a slanting edge instead of across its steps.
+void fine(uint t, vec2 at_, vec2 a, vec2 b, uvec2 me_, bool high, out uvec4 four, out uint w, out ivec3 extra)
+{
+    float la = length(a), lb = length(b), wide = max(la, lb);
+    uvec2 q[4];
+    int fx = 128, fy_ = 128;
+    if (wide > 1.3) {
+        vec2 o[4];
+        if (lb > 2.0 * la || la > 2.0 * lb) {
+            vec2 along = lb > la ? b : a;
+            for (int k = 0; k < 4; k++) o[k] = along * (float(k) * 0.25 - 0.375);
+        } else {
+            o[0] = -0.25 * a - 0.25 * b; o[1] = 0.25 * a - 0.25 * b; o[2] = -0.25 * a + 0.25 * b; o[3] = 0.25 * a + 0.25 * b;
+        }
+        for (int k = 0; k < 4; k++) q[k] = texel(t, int(floor(at_.x + o[k].x)), int(floor(at_.y + o[k].y)), me_);
+    } else {
+        vec2 h = at_ - 0.5;
+        ivec2 l = ivec2(floor(h));
+        ivec2 f = ivec2((h - vec2(l)) * 256.0);
+        float hard = mix(1.5, 1.0, clamp((wide - 0.5) * 2.0, 0.0, 1.0));
+        fx = clamp(128 + int(float(f.x - 128) * hard), 0, 255);
+        fy_ = clamp(128 + int(float(f.y - 128) * hard), 0, 255);
+        for (int k = 0; k < 4; k++) q[k] = texel(t, l.x + (k & 1), l.y + (k >> 1), me_);
+    }
+    four = uvec4(q[0].x, q[1].x, q[2].x, q[3].x);
+    w = uint(fx) | (uint(fy_) << 8);
+    ivec3 c[4], plain[4];
+    for (int k = 0; k < 4; k++) {
+        plain[k] = base_rgb(q[k].x);
+        c[k] = plain[k] + (high ? more(t, q[k].x, q[k].y) : ivec3(0));
+    }
+    ivec3 flat_ = ((plain[0] * (256 - fx) + plain[1] * fx) * (256 - fy_) + (plain[2] * (256 - fx) + plain[3] * fx) * fy_) / 65536;
+    ivec3 want = ((c[0] * (256 - fx) + c[1] * fx) * (256 - fy_) + (c[2] * (256 - fx) + c[3] * fx) * fy_) / 65536;
+    if (wide <= 1.3) {
+        ivec3 m = abs(c[0] - c[3]), s = abs(c[1] - c[2]);
+        int d1 = m.x + m.y + m.z, d2 = s.x + s.y + s.z;
+        ivec3 cut;
+        if (d1 < d2)        // the edge runs from the first to the last
+            cut = fx > fy_ ? c[0] + ((c[1] - c[0]) * fx + (c[3] - c[1]) * fy_) / 256
+                           : c[0] + ((c[3] - c[2]) * fx + (c[2] - c[0]) * fy_) / 256;
+        else
+            cut = fx + fy_ < 256 ? c[0] + ((c[1] - c[0]) * fx + (c[2] - c[0]) * fy_) / 256
+                                 : c[3] + ((c[2] - c[3]) * (256 - fx) + (c[1] - c[3]) * (256 - fy_)) / 256;
+        int k = abs(d1 - d2) * 256 / (d1 + d2 + 24);
+        want += (cut - want) * k / 256;
+    }
+    extra = want - flat_;
+}
+
+// THE OUTLINE OF WHAT IS CUT OUT (trees, fences, people): how much of this pixel the
+// picture covers, of 256 -- from the four texels round it near, from four spread over the
+// pixel far -- and a texel of it that is not a hole, to take its colour from.
+int cover(uint t, vec2 at_, vec2 a, vec2 b, out uvec2 solid)
+{
+    float la = length(a), lb = length(b), wide = max(la, lb);
+    solid = uvec2(0u);
+    if (wide > 1.3) {
+        int n = 0;
+        for (int k = 0; k < 4; k++) {
+            vec2 o;
+            if (lb > 2.0 * la || la > 2.0 * lb) o = (lb > la ? b : a) * (float(k) * 0.25 - 0.375);
+            else o = a * ((k & 1) != 0 ? 0.25 : -0.25) + b * (k > 1 ? 0.25 : -0.25);
+            uvec2 q = texel(t, int(floor(at_.x + o.x)), int(floor(at_.y + o.y)), uvec2(0u));
+            if (q.x != 0u) { n++; solid = q; }
+        }
+        return n * 64;
+    }
+    vec2 h = at_ - 0.5;
+    ivec2 l = ivec2(floor(h));
+    vec2 f = h - vec2(l);
+    float sum = 0.0, best = 0.0;
+    for (int k = 0; k < 4; k++) {
+        uvec2 q = texel(t, l.x + (k & 1), l.y + (k >> 1), uvec2(0u));
+        float part = ((k & 1) != 0 ? f.x : 1.0 - f.x) * ((k >> 1) != 0 ? f.y : 1.0 - f.y);
+        if (q.x == 0u) continue;
+        sum += part;
+        if (part >= best) { best = part; solid = q; }
+    }
+    if (solid.x == 0u) return 0;
+    return int(clamp((sum - 0.5) / clamp(wide, 0.2, 1.0) + 0.5, 0.0, 1.0) * 256.0);
+}
+
+// the four numbers' colours and their shade, as the screen's pass will make them
+ivec3 plain_of(uint q, uint w)
+{
+    int fx = int(w & 255u), fy_ = int((w >> 8) & 255u);
+    ivec3 top = base_rgb(q & 255u) * (256 - fx) + base_rgb((q >> 8) & 255u) * fx;
+    ivec3 low = base_rgb((q >> 16) & 255u) * (256 - fx) + base_rgb(q >> 24) * fx;
+    return (top * (256 - fy_) + low * fy_) / 65536;
+}
+ivec3 shade_of(uint d) { return ivec3(int((d >> 16) & 255u), int((d >> 8) & 255u), int(d & 255u)) - 128; }
+uint shade(ivec3 e) { uvec3 u = uvec3(clamp(e + 128, 0, 255)); return (u.x << 16) | (u.y << 8) | u.z; }
+
+// one pixel: its new colour (and its depth and owner stored)
+uint pixel(ivec2 at, uint colour, uint first, uint count)
+{
+    int pi = at.y * pc.width + at.x;
+    bool fresh = pc.from == 0;
+    if (count == 0u) {
+        if (fresh) { frame[pi] = 0xffff0000u; depth[pi] = 0.0; }
+        return colour;
+    }
+    int owner = fresh ? -1 : bitfieldExtract(int(frame[pi]), 16, 16);
+    float there = fresh ? 0.0 : depth[pi];
+    float py = float(at.y) + 0.5;
+
+    bool rims = false;
+    for (int turn = 0; turn < 2; turn++) {
+    if (turn == 1 && !rims) break;
+    for (uint n = 0u; n < count; n++) {
+        uint t = bins[first + n];
+        if (turn == 1 && ((tri[t].flags & KEYED) == 0 || tri[t].flat_c >= 0)) continue;
+        if (at.y < tri[t].ys || at.y > tri[t].ye) continue;
+        float xa = tri[t].x0 + (py - tri[t].y0) * tri[t].s_long;
+        float xb = py < tri[t].y1 ? tri[t].x0 + (py - tri[t].y0) * tri[t].s_up
+                                  : tri[t].x1 + (py - tri[t].y1) * tri[t].s_low;
+        if (xa > xb) { float s = xa; xa = xb; xb = s; }
+        xa -= 0.5; xb -= 0.5;
+        int minx = tri[t].minx, maxx = tri[t].maxx;
+        if (!(xa <= float(maxx) && xb >= float(minx))) continue;
+        int xs = xa <= float(minx) ? minx : iceil_(xa), xe = xb >= float(maxx) ? maxx : ifloor_(xb);
+        if (at.x < xs || at.x > xe) continue;
+
+        float fx = float(xs) + 0.5 - tri[t].ax, fy = py - tri[t].ay;
+        float iz0 = tri[t].ia + fx * tri[t].diz + fy * tri[t].dizy;
+        float iz = iz0 + float(at.x - xs) * tri[t].diz;
+        float zbias = tri[t].zbias;
+        float mine = iz * zbias;
+        int flags = tri[t].flags, id = tri[t].id;
+        bool sprite = (flags & SPRITE) != 0;
+        bool cm = id >= 0 && (obj[id].flags & CARPET) != 0u;
+        if (!depth_keep(mine, there, owner, id, cm, sprite, py, tri[t].gvy, tri[t].eh)) continue;
+
+        // the texture's place: exact every eighth pixel of the row's stretch, straight between
+        int k = at.x - xs, seg = k & ~7, len = min(8, xe - xs - seg + 1);
+        float uz0 = tri[t].ua + fx * tri[t].duz + fy * tri[t].duzy;
+        float vz0 = tri[t].va + fx * tri[t].dvz + fy * tri[t].dvzy;
+        float r0 = 1.0 / (iz0 + float(seg) * tri[t].diz);
+        float r1 = 1.0 / (iz0 + float(seg + len) * tri[t].diz);
+        float u0 = (uz0 + float(seg) * tri[t].duz) * r0, v0 = (vz0 + float(seg) * tri[t].dvz) * r0;
+        float u1 = (uz0 + float(seg + len) * tri[t].duz) * r1, v1 = (vz0 + float(seg + len) * tri[t].dvz) * r1;
+        float part = 65536.0 / float(len);
+        int ui = int(u0 * 65536.0) + (k - seg) * int((u1 - u0) * part);
+        int vi = int(v0 * 65536.0) + (k - seg) * int((v1 - v0) * part);
+
+        int tu = ui >> 16, tv = vi >> 16;
+        if ((flags & WRAPS) != 0) { tu &= tri[t].wrap_mask; tv &= tri[t].wrap_mask; }
+        else { tu = clamp(tu, 0, 255); tv = clamp(tv, 0, 255); }
+        int o = tv * 256 + tu;
+        int flat_c = tri[t].flat_c;
+        uint idx;
+        if (flat_c >= 0) idx = uint(flat_c);
+        else {
+            if (o >= tri[t].avail) continue;
+            uint where = uint(tri[t].page) * 65536u + uint(o);
+            idx = byte_at(pages[where >> 2], where);
+        }
+        int covered = 256;
+        uint place = uint(o);
+        vec2 at_ = vec2(float(ui), float(vi)) / 65536.0;
+        vec2 da = (vec2(tri[t].duz, tri[t].dvz) - at_ * tri[t].diz) / iz;
+        vec2 db = (vec2(tri[t].duzy, tri[t].dvzy) - at_ * tri[t].dizy) / iz;
+        if ((flags & KEYED) != 0 && flat_c < 0 && pc.filtered >= 2) {
+            uvec2 solid;
+            covered = cover(t, at_, da, db, solid);
+            if (covered < 8) continue;
+            if (turn == 0 && covered < 250) { rims = true; continue; }
+            if (turn == 1 && covered >= 250) continue;
+            if (covered >= 250) covered = 256;
+            if (idx == 0u) { idx = solid.x; place = solid.y; }
+        }
+        if ((flags & KEYED) != 0 && idx == 0u) continue;
+        uint was_quad = quad, was_w = part_w, was_deep = deep;
+        if ((flags & GLASS) != 0) {
+            if (idx == 0u) continue;
+            uint row = idx >= uint(pc.smg_rows) ? uint(pc.smg_rows - 1) : idx;
+            uint where = 65536u + row * 256u + colour;
+            colour = byte_at(tables[where >> 2], where);
+            uint through = 0u;
+            for (int q = 0; q < 32; q += 8) {
+                where = 65536u + row * 256u + ((quad >> q) & 255u);
+                through |= byte_at(tables[where >> 2], where) << q;
+            }
+            quad = through;
+            deep = ((deep >> 1) & 0x7f7f7fu) + 0x404040u;     // (seen through: less of it)
+            continue;
+        }
+        uvec4 four = uvec4(idx);
+        uint w = 0u;
+        uint orig = idx;
+        ivec3 extra = ivec3(0);
+        bool high = flat_c < 0 && tri[t].hi_pal >= 0;
+        if (flat_c < 0 && pc.filtered >= 2) {
+            fine(t, at_, da, db, uvec2(idx, place), high, four, w, extra);
+        } else if (flat_c < 0 && pc.filtered != 0) {
+            int ub = ui - 32768, vb = vi - 32768, lu = ub >> 16, lv = vb >> 16;
+            uvec2 me_ = uvec2(idx, uint(o));
+            uvec2 t00 = texel(t, lu, lv, me_), t10 = texel(t, lu + 1, lv, me_), t01 = texel(t, lu, lv + 1, me_), t11 = texel(t, lu + 1, lv + 1, me_);
+            four = uvec4(t00.x, t10.x, t01.x, t11.x);
+            int fx = (ub >> 8) & 255, fy_ = (vb >> 8) & 255;
+            w = uint(fx) | (uint(fy_) << 8);
+            if (high) {
+                ivec3 top = more(t, t00.x, t00.y) * (256 - fx) + more(t, t10.x, t10.y) * fx;
+                ivec3 low = more(t, t01.x, t01.y) * (256 - fx) + more(t, t11.x, t11.y) * fx;
+                extra = (top * (256 - fy_) + low * fy_) / 65536;
+            }
+        } else if (high) extra = more(t, idx, uint(o));
+        if (tri[t].fade >= 0) {
+            uint where = uint(tri[t].fade) + idx;
+            idx = byte_at(tables[where >> 2], where);
+            for (int q = 0; q < 4; q++) {
+                where = uint(tri[t].fade) + four[q];
+                four[q] = byte_at(tables[where >> 2], where);
+            }
+        }
+        quad = four.x | (four.y << 8) | (four.z << 16) | (four.w << 24);
+        part_w = w;
+        deep = FLAT_DEEP;
+        if (high || (flat_c < 0 && pc.filtered >= 2)) {
+            if (tri[t].fade >= 0) {          // darkened by the distance: the extra with it
+                ivec3 was = base_rgb(orig), now = base_rgb(idx);
+                extra = extra * min(256, (now.x + now.y + now.z + 12) * 256 / (was.x + was.y + was.z + 12)) / 256;
+            }
+            uvec3 e = uvec3(clamp(extra + 128, 0, 255));
+            deep = (e.x << 16) | (e.y << 8) | e.z;
+        }
+        if (covered < 256) {          // the rim: part this, part what was there
+            ivec3 mine_ = plain_of(quad, part_w) + shade_of(deep), under = plain_of(was_quad, was_w) + shade_of(was_deep);
+            ivec3 both = (mine_ * covered + under * (256 - covered)) / 256;
+            if (covered < 128) {      // (more of what was there: it stays what the pixel is)
+                quad = was_quad; part_w = was_w;
+                deep = shade(both - plain_of(quad, part_w));
+                continue;
+            }
+            deep = shade(both - plain_of(quad, part_w));
+        }
+        colour = idx;
+        there = mine;
+        owner = id;
+    }
+    }
+    frame[pi] = uint(owner) << 16;
+    depth[pi] = there;
+    return colour;
+}
+
+// Four pixels share a word of a picture.  No atomics: the group's invocations lay their
+// colours side by side and one of the four writes the word.
+shared uint made[128];
+uint byte_of(uint word, uint n) { return (word >> ((n & 3u) * 8u)) & 255u; }
+
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    int tile = (at.y / 8) * pc.tiles_x + at.x / 16;
+    bool inside = at.x < pc.width && at.y < pc.height;
+    uint first = inside ? bins[2 * tile] : 0u, count = inside ? bins[2 * tile + 1] : 0u;
+    uint me = gl_LocalInvocationIndex;
+    uint pi = uint(at.y * pc.width + at.x);
+    uint lo = uint((at.y / pc.scale) * (pc.width / pc.scale) + at.x / pc.scale);
+    uint start = 0u;
+    quad = 0u;
+    part_w = 0u;
+    deep = FLAT_DEEP;
+    if (inside) {
+        // what is there: the game's own pixel -- or, in a second list, the big one drawn
+        // before, where the game has not painted over it since
+        start = byte_of(col[lo >> 2], lo);
+        quad = start * 0x01010101u;
+        if (pc.from == 1 && start == byte_of(ref[lo >> 2], lo)) {
+            quad = big[3u * pi];
+            part_w = big[3u * pi + 1u];
+            deep = big[3u * pi + 2u];
+            // (the number a blend goes through: the nearest of the four)
+            uint near = ((part_w & 255u) >= 128u ? 8u : 0u) + (((part_w >> 8) & 255u) >= 128u ? 16u : 0u);
+            start = (quad >> near) & 255u;
+        } else if (pc.from == 0 && pc.filtered != 0 && pc.scale > 1) {
+            // the sky and the ground the CPU painted small: smoothed the same way
+            int lw = pc.width / pc.scale, lh = pc.height / pc.scale;
+            vec2 p = (vec2(at) + 0.5) / float(pc.scale) - 0.5;
+            ivec2 a = ivec2(floor(p));
+            uvec2 f = uvec2((p - vec2(a)) * 255.0);
+            ivec2 b0 = clamp(a, ivec2(0), ivec2(lw - 1, lh - 1)), b1 = clamp(a + 1, ivec2(0), ivec2(lw - 1, lh - 1));
+            int after = lw * lh;          // the copy kept behind ref: nothing writes it while we read
+            uint i00 = uint(after + b0.y * lw + b0.x), i10 = uint(after + b0.y * lw + b1.x), i01 = uint(after + b1.y * lw + b0.x), i11 = uint(after + b1.y * lw + b1.x);
+            // (col and ref are being written by the other groups)
+            quad = byte_of(ref[i00 >> 2], i00) | (byte_of(ref[i10 >> 2], i10) << 8) |
+                   (byte_of(ref[i01 >> 2], i01) << 16) | (byte_of(ref[i11 >> 2], i11) << 24);
+            part_w = f.x | (f.y << 8);
+            sky((vec2(at) + 0.5) / float(pc.scale) - 0.5);
+        }
+    }
+    made[me] = inside ? pixel(at, start, first, count) : 0u;
+    if (inside) { big[3u * pi] = quad; big[3u * pi + 1u] = part_w; big[3u * pi + 2u] = deep; }
+    barrier();
+    if (!inside) return;
+    uint s = uint(pc.scale);
+    if (at.y % pc.scale == 0 && (gl_LocalInvocationID.x % (4u * s)) == 0u) {
+        uint w = made[me] | (made[me + s] << 8) | (made[me + 2u * s] << 16) | (made[me + 3u * s] << 24);
+        col[lo >> 2] = w;
+        ref[lo >> 2] = w;
+    }
+}

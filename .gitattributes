@@ -1,0 +1,4 @@
+*.patch -text
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.comp text eol=lf

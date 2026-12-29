@@ -1,0 +1,44 @@
+#version 450
+// The big picture to the screen: the GPU's 3D, and over it what the game drew itself
+// afterwards (dashboard, writing): those are the pixels of its small picture that are no
+// longer what the GPU gave it.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer Final { uint fin[]; };     // the game's picture, a byte a pixel
+layout(std430, binding = 1) readonly buffer Ref { uint ref[]; };       // ...as the GPU left it
+layout(std430, binding = 2) readonly buffer Big { uint big[]; };
+layout(std430, binding = 3) readonly buffer Pal { uint pal[]; };
+layout(std430, binding = 4) writeonly buffer Out { uint outp[]; };
+layout(std430, binding = 5) readonly buffer Over { uint over[]; };     // the 2D art in 65K colours: its 256-colour number << 24 | rgb
+layout(push_constant) uniform P { int width, height, scale, rows3d, light; } pc;
+// two colours, k of 256 of the way from one to the other, byte by byte
+uint between(uint a, uint b, uint k)
+{
+    uint lo_ = (((a & 0x00ff00ffu) * (256u - k) + (b & 0x00ff00ffu) * k) >> 8) & 0x00ff00ffu;
+    uint hi_ = (((a >> 8) & 0x00ff00ffu) * (256u - k) + ((b >> 8) & 0x00ff00ffu) * k) & 0xff00ff00u;
+    return lo_ | hi_;
+}
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (at.x >= pc.width || at.y >= pc.height) return;
+    uint lo = uint((at.y / pc.scale) * (pc.width / pc.scale) + at.x / pc.scale);
+    uint pi = uint(at.y * pc.width + at.x);
+    uint f = (fin[lo >> 2] >> ((lo & 3u) * 8u)) & 255u;
+    uint out_ = pal[f];
+    if (at.y < pc.rows3d && f == ((ref[lo >> 2] >> ((lo & 3u) * 8u)) & 255u)) {
+        uint q = big[3u * pi], w = big[3u * pi + 1u], d = big[3u * pi + 2u];
+        if (q == (q & 255u) * 0x01010101u) out_ = pal[q & 255u];
+        else out_ = between(between(pal[q & 255u], pal[(q >> 8) & 255u], w & 255u),
+                            between(pal[(q >> 16) & 255u], pal[q >> 24], w & 255u), (w >> 8) & 255u);
+        if (d != 0x808080u) {                 // the 65K-colour set's finer shade (less in a fade)
+            ivec3 e = (ivec3(int((d >> 16) & 255u), int((d >> 8) & 255u), int(d & 255u)) - 128) * pc.light / 256;
+            ivec3 v = clamp(ivec3(int((out_ >> 16) & 255u), int((out_ >> 8) & 255u), int(out_ & 255u)) + e, 0, 255);
+            out_ = (out_ & 0xff000000u) | (uint(v.x) << 16) | (uint(v.y) << 8) | uint(v.z);
+        }
+    }
+    else {
+        uint o = over[lo];                    // the dashboard, the mirror's frame: where they are what shows
+        if (o != 0u && (o >> 24) == f) out_ = between(out_, 0xff000000u | (o & 0xffffffu), uint(pc.light));
+    }
+    outp[pi] = out_;
+}
